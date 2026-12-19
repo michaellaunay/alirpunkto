@@ -1,5 +1,7 @@
 """Common host and FileStorage boundary for the ZODB maintenance commands."""
+import argparse
 from contextlib import closing, contextmanager
+import importlib
 import os
 from pathlib import Path
 import stat
@@ -31,24 +33,58 @@ def require_host_root():
     raise Refused("Run on the Linux host, outside containers and chroots.")
 
 
+def command_parser(description):
+    """Guard the command itself, including direct calls from Python."""
+    require_host_root()
+    # Do not let the application import discover another deployment's .env.
+    from cryptography.fernet import Fernet
+    os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+    os.environ["SECRET_KEY"] = Fernet.generate_key().decode()
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
+    parser.add_argument("--data-fs", required=True, type=Path, help="existing FileStorage")
+    parser.add_argument("--debug", action="store_true", help="show redacted error locations")
+    return parser
+
+
+def _diagnostic(exc):
+    if isinstance(exc, Refused):
+        return str(exc)
+    if isinstance(exc, ImportError):
+        return "Cannot import a module. Check the code, virtual environment and access rights."
+    if isinstance(exc, FileNotFoundError):
+        return "File not found. Check the database and input paths."
+    if isinstance(exc, PermissionError):
+        return "Permission denied. Check directory access for the Data.fs owner."
+    if type(exc).__name__ == "LockError":
+        return "FileStorage is locked. Stop Pyramid and other writers."
+    return "Could not process the FileStorage or input files."
+
+
+def _debug_error(exc):
+    # Never format exception text, source lines or locals. LDAP errors and
+    # deserialization failures can contain personal data and passwords.
+    print(f"debug: uid={os.geteuid()} gid={os.getegid()}", file=sys.stderr)
+    while exc is not None:
+        print(f"debug: {type(exc).__name__}", file=sys.stderr)
+        frame = exc.__traceback__
+        while frame is not None:
+            code = frame.tb_frame.f_code
+            print(f"  {os.path.basename(code.co_filename)}:{frame.tb_lineno} {code.co_name}",
+                  file=sys.stderr)
+            frame = frame.tb_next
+        exc = exc.__cause__
+
+
 def run(command, argv):
-    """Check privileges before parsing arguments or importing the application."""
+    argv = sys.argv[1:] if argv is None else argv
     try:
-        require_host_root()
-        # The model import initializes the web app's secret cache. Offline
-        # storage access needs no signing key or implicit discovery of .env.
-        from cryptography.fernet import Fernet
-        os.environ["PYTHON_DOTENV_DISABLED"] = "1"
-        os.environ["SECRET_KEY"] = Fernet.generate_key().decode()
         command(argv)
         return 0
-    except Refused as exc:
-        print(f"error: {exc}", file=sys.stderr)
     except Exception as exc:
-        # Deserialization and directory exceptions may include private data.
-        print(f"error: {type(exc).__name__}. Check Data.fs, its lock and permissions.",
-              file=sys.stderr)
-    return 1
+        print(f"error: {type(exc).__name__}: {_diagnostic(exc)}", file=sys.stderr)
+        if "--debug" in argv:
+            _debug_error(exc)
+        return 1
 
 
 def _assume_owner(info):
@@ -59,6 +95,12 @@ def _assume_owner(info):
 
 @contextmanager
 def storage_path(path: Path):
+    require_host_root()
+    # The checkout and virtual environment may be below a private home.
+    # Load trusted code now, but never open the database as the launcher.
+    for module in ("ZODB.FileStorage", "alirpunkto.models.candidature",
+                   "alirpunkto.models.users", "BTrees.OOBTree"):
+        importlib.import_module(module)
     # The Docker volume's ancestors may be traversable only by root. Keep
     # a directory descriptor, then permanently drop privileges before
     # reading any pickle or creating sidecars owned by the application.

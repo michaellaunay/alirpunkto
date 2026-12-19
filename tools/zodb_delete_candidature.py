@@ -1,14 +1,23 @@
-"""Preview removal of one unconverted candidature. Stop Pyramid and back up first."""
-import argparse
+"""Preview removal of unconverted candidatures. Stop Pyramid and back up first."""
+import importlib
 import json
 from pathlib import Path
 import ssl
 import sys
+from typing import NamedTuple
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import _zodb_admin as admin
+
+
+class Removal(NamedTuple):
+    oid: str
+    state: str
+    revision: bytes
+    member_oid: str | None
+    member_revision: bytes | None
 
 
 def _directory_settings(args):
@@ -30,10 +39,23 @@ def _directory_settings(args):
     return settings
 
 
-def _require_absent_from_ldap(oid, settings):
-    """Only a successful, empty subtree search establishes absence."""
+def _search(conn, base, oid, attributes):
     import ldap3
     from ldap3.utils.conv import escape_filter_chars
+
+    # ldap3 returns False for both zero matches and failed searches.
+    conn.search(base, f"(uid={escape_filter_chars(oid)})",
+                search_scope=ldap3.SUBTREE, attributes=attributes)
+    if (conn.result.get("type") != "searchResDone"
+            or conn.result.get("result") != 0 or conn.result.get("referrals")
+            or not isinstance(conn.response, list)
+            or any(row.get("type") != "searchResEntry" for row in conn.response)):
+        raise admin.Refused("Incomplete LDAP search.")
+    return conn.response
+
+
+def _check_directory(plan, settings):
+    import ldap3
 
     base = settings["LDAP_BASE_DN"]
     user = ",".join(filter(None, (settings["LDAP_LOGIN"], settings.get("LDAP_OU"), base)))
@@ -57,24 +79,28 @@ def _require_absent_from_ldap(oid, settings):
                               receive_timeout=10) as conn:
             if not conn.bound:
                 raise admin.Refused("LDAP bind failed.")
-            # ldap3 returns False for both zero matches and failed searches.
-            conn.search(base, f"(uid={escape_filter_chars(oid)})",
-                        search_scope=ldap3.SUBTREE, attributes=[ldap3.NO_ATTRIBUTES])
-            if (conn.result.get("type") != "searchResDone"
-                    or conn.result.get("result") != 0 or conn.result.get("referrals")):
-                raise admin.Refused("Incomplete LDAP search.")
-            if conn.response != []:
-                raise admin.Refused("LDAP account or referral found. Refusing deletion.")
+            for item in plan:
+                if _search(conn, base, item.oid, [ldap3.NO_ATTRIBUTES]):
+                    raise admin.Refused(f"LDAP account found for {json.dumps(item.oid)}.")
+                if item.member_oid is None:
+                    continue
+                # Upgrades modify employeeType on the original UID in place.
+                # The Docker seed also uses ORDINARY_MEMBER for ordinary users.
+                matches = _search(conn, base, item.member_oid, ["employeeType"])
+                if (len(matches) != 1 or matches[0]["attributes"].get("employeeType")
+                        not in (["ORDINARY"], ["ORDINARY_MEMBER"])):
+                    raise admin.Refused("LDAP cannot confirm one ordinary member for "
+                                        f"upgrade {json.dumps(item.oid)}.")
     except admin.Refused:
         raise
     except Exception as exc:
-        raise admin.Refused("Cannot verify absence of the UID in LDAP.") from exc
+        raise admin.Refused("Cannot verify the account status in LDAP.") from exc
 
 
 def _candidate(root, oid):
     from alirpunkto.constants_and_globals import MEMBERS_BEING_MODIFIED
     from alirpunkto.models.candidature import Candidature, CandidatureStates
-    from alirpunkto.models.member import MemberRoles, MemberStates, MemberTypes
+    from alirpunkto.models.member import Member, MemberRoles, MemberStates, MemberTypes
 
     members = root["members"]
     if oid not in members:
@@ -85,12 +111,8 @@ def _candidate(root, oid):
     monitored = members.monitored_members
     if obj.oid != oid or monitored.get(oid, obj) is not obj:
         raise admin.Refused("Inconsistent OID or reminder reference.")
-    if any(key != oid and value is obj for mapping in (members, monitored)
-           for key, value in mapping.items()):
-        raise admin.Refused("Multiple keys reference this candidature.")
-    if getattr(obj, "existing_member_oid", None) is not None or oid in root.get(
-            MEMBERS_BEING_MODIFIED, {}):
-        raise admin.Refused("Linked to an existing member or password reset.")
+    if oid in root.get(MEMBERS_BEING_MODIFIED, {}):
+        raise admin.Refused("Linked to a password reset.")
     if (obj.member_state is not MemberStates.DRAFT
             or obj.type not in (None, MemberTypes.ORDINARY, MemberTypes.COOPERATOR)):
         raise admin.Refused("Member state or type protects this record.")
@@ -112,44 +134,77 @@ def _candidate(root, oid):
                 or (event.function_name == "state" and "APPROVED" in
                     (event.value_before, event.value_after))):
             raise admin.Refused("Member history protects this record.")
-    return obj
+    member_oid = getattr(obj, "existing_member_oid", None)
+    member_revision = None
+    if member_oid is not None:
+        member = members.get(member_oid)
+        if (not member_oid or member_oid == oid or obj.type is not MemberTypes.COOPERATOR
+                or not isinstance(member, Member) or member.oid != member_oid
+                or member.type is not MemberTypes.ORDINARY
+                or (isinstance(member, Candidature)
+                    and member.candidature_state is not CandidatureStates.APPROVED)):
+            raise admin.Refused("Cannot confirm the linked ordinary member in ZODB.")
+        member_revision = member._p_serial
+    return Removal(oid, obj.candidature_state.name, obj._p_serial, member_oid, member_revision)
+
+
+def _plan(root, oids):
+    members = root["members"]
+    plan = []
+    for oid in oids:
+        try:
+            plan.append(_candidate(root, oid))
+        except admin.Refused as exc:
+            raise admin.Refused(f"{json.dumps(oid)}: {exc}") from exc
+    # Scan each index only once, regardless of batch size.
+    targets = {id(members[oid]): oid for oid in oids}
+    for mapping in (members, members.monitored_members):
+        for key, value in mapping.items():
+            if id(value) in targets and targets[id(value)] != key:
+                raise admin.Refused("Multiple keys reference this candidature.")
+    return plan
 
 
 def _delete(argv):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--data-fs", required=True, type=Path, help="existing FileStorage")
+    parser = admin.command_parser(__doc__)
     parser.add_argument("--env-file", required=True, type=Path, help="deployment LDAP settings")
     parser.add_argument("--ldap-host", help="host-side LDAP address")
     parser.add_argument("--ldap-port", type=int, help="host-side LDAP port")
-    parser.add_argument("--oid", required=True, action="append", help="one exact candidature OID")
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--oid", action="append", help="one exact candidature OID")
+    selection.add_argument("--oid-file", type=Path, help="reviewed UTF-8 list, one OID per line")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="commit the removal")
     mode.add_argument("--dry-run", action="store_true", help="preview only (default)")
     args = parser.parse_args(argv)
-    if len(args.oid) != 1 or not args.oid[0].strip():
+    if args.oid is not None and (len(args.oid) != 1 or not args.oid[0].strip()):
         parser.error("provide exactly one non-empty --oid")
-    oid = args.oid[0]
+    oids = args.oid or args.oid_file.read_text(encoding="utf-8").splitlines()
+    if (not oids or len(oids) != len(set(oids))
+            or any(not oid or oid.strip() != oid for oid in oids)):
+        raise admin.Refused("Expected distinct OIDs, one per line without surrounding spaces.")
     settings = _directory_settings(args)
+    # Load the LDAP client and hostname codec before leaving a private checkout.
+    importlib.import_module("ldap3.utils.conv")
+    importlib.import_module("encodings.idna")
     with admin.storage_path(args.data_fs) as name:
-        # Preflight read-only: opening a damaged storage for writing can
-        # truncate an unfinished transaction or initialize an empty root.
+        # A writable FileStorage immediately creates/truncates sidecars.
+        # Finish every eligibility and directory check before opening it.
         with admin.database(name) as root:
-            obj = _candidate(root, oid)
-            revision = obj._p_serial
-            state = obj.candidature_state.name
-            if not args.apply:
-                _require_absent_from_ldap(oid, settings)
+            plan = _plan(root, oids)
+            _check_directory(plan, settings)
         if args.apply:
             with admin.database(name, write=True) as root:
-                obj = _candidate(root, oid)
-                if obj._p_serial != revision:
-                    raise admin.Refused("Candidature changed. Preview it again.")
-                _require_absent_from_ldap(oid, settings)
+                if _plan(root, oids) != plan:
+                    raise admin.Refused("Candidature or member changed. Preview again.")
                 members = root["members"]
-                members.monitored_members.pop(oid, None)
-                del members[oid]
+                for item in plan:
+                    members.monitored_members.pop(item.oid, None)
+                    del members[item.oid]
     action = "deleted" if args.apply else "dry run: would delete"
-    print(f"{action} {json.dumps(oid)} ({state})")
+    for item in plan:
+        kind = "upgrade" if item.member_oid else "registration"
+        print(f"{action} {json.dumps(item.oid)} ({item.state}, {kind})")
 
 
 def main(argv=None):

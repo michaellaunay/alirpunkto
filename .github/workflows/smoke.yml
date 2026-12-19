@@ -125,6 +125,8 @@ jobs:
           generate_ldif_records | python3 docker/generate_ldif.py \
             docker/initials_users.ldif \
             docker/initials_users.generated.ldif
+          echo "SMOKE_COOPERATOR=$USER1_UUID" >> "$GITHUB_ENV"
+          echo "SMOKE_ORDINARY=$USER2_UUID" >> "$GITHUB_ENV"
 
       - name: Validate the compose files with a strict parser
         # Tenth audit pass (§8): a duplicate args: key slipped into the
@@ -202,6 +204,20 @@ jobs:
           case " ${apache_ips} " in
             *" ${ip} "*) echo "client_addr is the proxy address — trusted_proxy is wrong"; exit 1;;
           esac
+
+      - name: Set up host Python for offline maintenance
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Exercise host root and the Data.fs owner against real LDAP
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r requirements.lock
+          ${COMPOSE_CMD} stop pyramid
+          docker cp alirpunkto-pyramid:/home/alirpunkto/app/var/filestorage/Data.fs "$RUNNER_TEMP/Data.fs"
+          bash tests/smoke_zodb_admin.sh
 
       - name: Compose diagnostics
         if: failure()

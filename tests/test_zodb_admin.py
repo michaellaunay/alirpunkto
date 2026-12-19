@@ -4,7 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ldap3
 import pytest
@@ -367,3 +367,209 @@ def test_no_abbreviated_apply_or_second_oid(store, directory, extra):
         _delete(store, *extra)
     assert result.value.code == 2
     assert store.read_bytes() == before
+
+
+def _snapshot(path):
+    """Include sidecar content, metadata and identity, even after a refused apply."""
+    return {
+        item.name: (item.read_bytes(), item.stat().st_mode, item.stat().st_ino,
+                    item.stat().st_mtime_ns)
+        for item in path.parent.iterdir()
+    }
+
+
+@pytest.mark.parametrize("reason", ["present", "unavailable"])
+def test_failed_ldap_preflight_preserves_every_file(store, directory, reason):
+    if reason == "present":
+        directory.strategy.add_entry(f"uid={OID},{BASE}", {"uid": OID})
+    else:
+        directory.search = Mock(side_effect=OSError("offline"))
+    Path(str(store) + ".tmp").write_bytes(b"must survive")
+    before = _snapshot(store)
+    assert _delete(store, "--apply") == 1
+    assert _snapshot(store) == before
+
+
+def _upgrade(store, state="PENDING"):
+    with _database(store) as root:
+        obj = root["members"][OID]
+        obj.existing_member_oid = "member"
+        obj.candidature_state = CandidatureStates[state]
+
+
+@pytest.mark.parametrize("state", ["UNIQUE_DATA", "PENDING", "REFUSED"])
+@pytest.mark.parametrize("employee_type", ["ORDINARY", "ORDINARY_MEMBER"])
+def test_remove_upgrade_only_if_member_still_ordinary(store, directory, state, employee_type):
+    _upgrade(store, state)
+    directory.strategy.add_entry(f"uid=member,{BASE}",
+                                 {"uid": "member", "employeeType": employee_type})
+    with _database(store) as root:
+        serial = root["members"]["member"]._p_serial
+    before = _snapshot(store)
+    assert _delete(store) == 0
+    assert _snapshot(store) == before
+    assert _delete(store, "--apply") == 0
+    with _database(store) as root:
+        members = root["members"]
+        assert set(members) == {"member"}
+        assert members["member"]._p_serial == serial
+        assert OID not in members.monitored_members
+
+
+def test_upgrade_preserves_ordinary_member_still_stored_as_a_candidature(store, directory):
+    _upgrade(store)
+    with _database(store) as root:
+        original = Candidature()
+        original._oid = "member"
+        original.type = MemberTypes.ORDINARY
+        original.candidature_state = CandidatureStates.APPROVED
+        root["members"]["member"] = original
+    directory.strategy.add_entry(f"uid=member,{BASE}",
+                                 {"uid": "member", "employeeType": "ORDINARY"})
+    assert _delete(store, "--apply") == 0
+    with _database(store) as root:
+        assert set(root["members"]) == {"member"}
+        assert root["members"]["member"].candidature_state is CandidatureStates.APPROVED
+
+
+@pytest.mark.parametrize("reason", [
+    "COOPERATOR", "invalid-type", "duplicate", "absent", "missing-type",
+    "local-cooperator", "approved", "previous-approval", "own-uid", "self", "missing-member",
+])
+def test_ambiguous_or_completed_upgrade_is_refused(store, directory, reason):
+    _upgrade(store)
+    with _database(store) as root:
+        obj = root["members"][OID]
+        if reason == "self":
+            obj.existing_member_oid = OID
+        if reason == "missing-member":
+            del root["members"]["member"]
+        if reason == "local-cooperator":
+            root["members"]["member"].type = MemberTypes.COOPERATOR
+        if reason in ("approved", "previous-approval"):
+            obj.candidature_state = CandidatureStates.APPROVED
+        if reason == "previous-approval":
+            obj.member_state = MemberStates.DRAFT
+            obj.candidature_state = CandidatureStates.PENDING
+    if reason == "own-uid":
+        directory.strategy.add_entry(f"uid={OID},{BASE}", {"uid": OID})
+    if reason == "duplicate":
+        directory.strategy.add_entry(f"cn=another,{BASE}",
+                                     {"uid": "member", "employeeType": "ORDINARY"})
+    if reason != "absent":
+        attrs = {"uid": "member"}
+        if reason != "missing-type":
+            attrs["employeeType"] = reason if reason in ("COOPERATOR", "invalid-type") else "ORDINARY"
+        directory.strategy.add_entry(f"uid=member,{BASE}", attrs)
+    before = _snapshot(store)
+    assert _delete(store, "--apply") == 1
+    assert _snapshot(store) == before
+
+
+def test_batch_from_reviewed_list_is_atomic(store, directory, capsys):
+    with _database(store) as root:
+        other = Candidature()
+        other_oid = other.oid
+        members = root["members"]
+        members[other_oid] = members.monitored_members[other_oid] = other
+    assert _run(COMMANDS[0], store, "--kind", "candidature", "--oid-only") == 0
+    selection = store.parent / "selection"
+    selection.write_text(capsys.readouterr().out)
+    assert set(selection.read_text().splitlines()) == {OID, other_oid}
+    args = ("--env-file", str(store.parent / "settings"), "--oid-file", str(selection))
+    before = _snapshot(store)
+    assert _run(COMMANDS[1], store, *args) == 0
+    assert _snapshot(store) == before
+    directory.strategy.add_entry(f"uid={other_oid},{BASE}", {"uid": other_oid})
+    assert _run(COMMANDS[1], store, *args, "--apply") == 1
+    assert _snapshot(store) == before
+    directory.strategy.remove_entry(f"uid={other_oid},{BASE}")
+    assert _run(COMMANDS[1], store, *args, "--apply") == 0
+    with _database(store) as root:
+        assert set(root["members"]) == {"member"}
+        assert not root["members"].monitored_members
+
+
+@pytest.mark.parametrize("lines", ["", OID + "\n" + OID, OID + "\n\nmember"])
+def test_invalid_list_fails_before_deletion(store, directory, lines):
+    selection = store.parent / "selection"
+    selection.write_text(lines)
+    before = _snapshot(store)
+    assert _run(COMMANDS[1], store, "--env-file", str(store.parent / "settings"),
+                "--oid-file", str(selection), "--apply") == 1
+    assert _snapshot(store) == before
+
+
+def test_query_dates_and_search(store, capsys):
+    from datetime import datetime, timedelta, timezone
+
+    with _database(store) as root:
+        stamp = root["members"][OID]._p_mtime
+    day = datetime.fromtimestamp(stamp, timezone.utc).date()
+    tomorrow = day + timedelta(days=1)
+    args = ["--search", "PLIca", "--count"]
+    assert _run(COMMANDS[0], store, *args, "--since", str(day), "--before", str(tomorrow)) == 0
+    assert capsys.readouterr().out.strip() == "1"
+    for flag, limit in [("--before", day), ("--since", tomorrow)]:
+        assert _run(COMMANDS[0], store, *args, flag, str(limit)) == 0
+        assert capsys.readouterr().out.strip() == "0"
+
+
+@pytest.mark.parametrize("args", [
+    ["--votes"], ["--history"], ["--oid", OID, "--votes", "--oid-only"],
+    ["--oid", OID, "--history", "--count"],
+])
+def test_votes_and_history_require_one_json_record(store, args):
+    with pytest.raises(SystemExit) as result:
+        _run(COMMANDS[0], store, *args)
+    assert result.value.code == 2
+
+
+def test_votes_and_history_never_dump_raw_values(store, capsys):
+    from alirpunkto.models.candidature import Voter, VotingChoice
+
+    with _database(store) as root:
+        obj = root["members"][OID]
+        obj.voters = [Voter("one", "hidden@example.org", "Hidden", VotingChoice.YES),
+                      Voter("two", "other@example.org", "Other", "NO"),
+                      Voter("three", "third@example.org", "Third")]
+        obj.challenge = {"private-challenge": ("unknown", 42)}
+        seed = obj.seed
+    assert _run(COMMANDS[0], store, "--oid", OID, "--votes", "--history") == 0
+    out = capsys.readouterr().out
+    row = json.loads(out)
+    assert row["votes"] == [{"voter_oid": "one", "choice": "YES"},
+                            {"voter_oid": "two", "choice": "NO"},
+                            {"voter_oid": "three", "choice": None}]
+    assert any(event.get("after") == "PENDING" for event in row["history"])
+    assert all(event["at"] and event["action"] for event in row["history"])
+    for private in (seed, "private-", "@example.org", "Hidden", "Applicant", "password"):
+        assert private not in out
+
+
+@pytest.mark.parametrize("command,entry", [(COMMANDS[0], "_query"), (COMMANDS[1], "_delete")])
+def test_internal_entry_points_also_check_host_root(command, entry):
+    from tools import _zodb_admin
+
+    with patch("os.geteuid", return_value=1000), pytest.raises(_zodb_admin.Refused, match="root"):
+        getattr(importlib.import_module(command), entry)(["--help"])
+
+
+def test_diagnostics_identify_import_failure_without_echoing_secrets(store, capsys):
+    with patch("tools._zodb_admin.database", side_effect=ModuleNotFoundError("sensitive value")):
+        assert _run(COMMANDS[0], store, "--debug") == 1
+    err = capsys.readouterr().err
+    assert "ModuleNotFoundError" in err and "import" in err.lower()
+    assert "zodb_query.py" in err
+    assert "sensitive value" not in err
+
+
+def test_debug_on_ldap_failure_redacts_original_message(store, directory, capsys):
+    def offline(*args, **kwargs):
+        raise OSError("sensitive value")
+
+    directory.search = offline
+    assert _delete(store, "--debug") == 1
+    err = capsys.readouterr().err
+    assert "LDAP" in err and "OSError" in err
+    assert "sensitive value" not in err
