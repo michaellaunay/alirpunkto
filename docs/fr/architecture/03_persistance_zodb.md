@@ -51,6 +51,8 @@ est décrite dans `docker/README.md` (« Repopulating the ZODB »).
   temps.
 - Les candidatures refusées ou périmées restent en base ; aucune purge
   automatique n'existe (voir [09_taches_periodiques](09_taches_periodiques.md)).
+  Pour examiner les dossiers et retirer une candidature précise depuis
+  l'hôte, suivre le [guide d'administration ZODB](16_administration_zodb.md).
 
 ## Versionnage du schéma et étapes de migration (2026-08-04)
 

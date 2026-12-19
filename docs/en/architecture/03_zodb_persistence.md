@@ -50,6 +50,8 @@ is described in `docker/README.md` ("Repopulating the ZODB").
   time.
 - Refused or stale candidatures stay in the store; no automatic purge
   exists (see [09_periodic_tasks](09_periodic_tasks.md)).
+  To inspect records and remove one specific candidature from the host,
+  follow the [ZODB administration guide](16_zodb_administration.md).
 
 ## Schema versioning and upgrade steps (2026-08-04)
 

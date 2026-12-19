@@ -13,6 +13,7 @@ la version anglaise suit.
 | Journal des décisions au fil de l'eau | `fr/Journal de conception.md` |
 | Audits de sécurité et revues de code | `fr/audits/` |
 | Déployer (Docker ou hôte nu) | `../docker/README.md` |
+| Interroger la ZODB ou supprimer une candidature | [Administration ZODB](fr/architecture/16_administration_zodb.md) |
 | Intention initiale du projet (non normatif) | `fr/specifications_historiques/` |
 
 ## Principe de vérité
@@ -45,6 +46,7 @@ case of divergence, `docs/fr/` prevails.
 | Running design journal | `en/DesignJournal.md` |
 | Security audits and code reviews | `fr/audits/` (French) |
 | Deploy (Docker or bare metal) | `../docker/README.md` |
+| Query the ZODB or delete a candidature | [ZODB administration](en/architecture/16_zodb_administration.md) |
 | Initial intent of the project (non-normative) | `en/historical_specifications/`, `fr/specifications_historiques/` |
 
 The master plan of this layout is `en/Documentation Refactoring Plan.md`
