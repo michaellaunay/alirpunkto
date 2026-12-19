@@ -88,9 +88,10 @@ def test_the_lock_carries_the_advisory_floor(lock, package):
 def test_the_quality_lock_carries_the_filelock_floor():
     """Train 0118: filelock 3.32.6 — CVE-2026-112907/112913/112940
     (SQLite-backed and soft locks abused by another local account),
-    fixed in 4.2.1. Only the quality lane carries it (via
-    cachecontrol, under pip-audit)."""
-    assert _pinned("requirements-quality.lock", "filelock") >= (4, 2, 1)
+    fixed in 4.2.1. Train 0132 raises the floor to 4.3.0 for the
+    30 advisories reported against 4.2.4 in December. Only the quality
+    lane carries it (via cachecontrol, under pip-audit)."""
+    assert _pinned("requirements-quality.lock", "filelock") >= (4, 3, 0)
 
 
 def test_the_setuptools_ignores_are_both_dated_in_the_workflow():

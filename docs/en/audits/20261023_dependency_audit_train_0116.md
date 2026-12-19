@@ -58,8 +58,22 @@ Actual exposure: pyasn1 is the only runtime package — ldap3 decodes the direct
 
 The production venv on kuneagi01 is not rebuilt by the deployment: reinstall it from `requirements.lock` with `--require-hashes` to receive pyasn1 0.6.5.
 
+## 7. Follow-up of 19 December — train 0132
+
+The CI `pip-audit` command reported 30 advisories for `filelock` 4.2.4.
+Only the quality lock includes it, via `cachecontrol` and `pip-audit`.
+Regenerating that lock with `pip-compile` and
+`--upgrade-package filelock==4.3.0` preserves all other package versions.
+The runtime and test locks are unchanged.
+
+The minimum version test in `tests/test_october_2026_cve_floors.py`
+fails with 4.2.4 and passes with 4.3.0. After installation with
+`--require-hashes`, the same audit command reports no outstanding
+advisories. The two existing `setuptools` exceptions are unchanged.
+
 ## Log
 
 - 2026-10-23: diagnosis of the two red runs, three pins raised, lock test, filing of this note.
 - 2026-10-24: follow-up (§5) — filelock raised in the quality lock, second dated setuptools ignore, train 0118.
 - 2026-11-23: follow-up (§6) — pyasn1, soupsieve and msgpack raised, November floor test, train 0127.
+- On 19 December 2026, train 0132 raises filelock to 4.3.0 in the quality lock (§7).

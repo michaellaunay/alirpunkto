@@ -58,8 +58,23 @@ Exposition réelle : pyasn1 est le seul paquet runtime — ldap3 décode avec lu
 
 Le venv de production sur kuneagi01 n'est pas reconstruit par le déploiement : le réinstaller depuis `requirements.lock` avec `--require-hashes` pour recevoir pyasn1 0.6.5.
 
+## 7. Suivi du 19 décembre — train 0132
+
+La commande `pip-audit` de la CI a signalé 30 avis sur `filelock` 4.2.4.
+Seul le verrou qualité contient ce paquet, via `cachecontrol` et
+`pip-audit`. La régénération du verrou avec `pip-compile` et
+`--upgrade-package filelock==4.3.0` conserve les versions des autres
+paquets. Les verrous de production et de test restent inchangés.
+
+Le test de version minimale de `tests/test_october_2026_cve_floors.py`
+échoue avec 4.2.4 et réussit avec 4.3.0. Après installation avec
+`--require-hashes`, la même commande d'audit ne signale plus aucun avis
+à traiter. Les deux exceptions existantes pour `setuptools` restent
+inchangées.
+
 ## Journal
 
 - 2026-10-23 : diagnostic des deux runs rouges, relevé des trois épingles, test de verrouillage, versement de cette note.
 - 2026-10-24 : suivi (§5) — filelock relevé dans le verrou qualité, second ignore setuptools daté, train 0118.
 - 2026-11-23 : suivi (§6) — pyasn1, soupsieve et msgpack relevés, test de plancher de novembre, train 0127.
+- Le 19 décembre 2026, le train 0132 relève filelock à 4.3.0 dans le verrou qualité (§7).
